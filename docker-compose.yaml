@@ -1,0 +1,281 @@
+services:
+  kafka:
+    image: apache/kafka:latest
+    container_name: kafka
+    hostname: kafka
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+    environment:
+      # KRaft
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      # Single-node
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+    networks:
+      - iceberg_net
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    ports:
+      - "9021:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - iceberg_net
+
+  producer:
+    container_name: clickstream-producer
+    build:
+      context: ./producer
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BROKER: kafka:29092
+
+    networks:
+      - iceberg_net
+
+  ## FLINK
+
+  jobmanager:
+    container_name: jobmanager
+    build:
+      context: ./flink
+    ports:
+      - 18081:18081
+    command: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        rest.port: 18081
+        state.backend: rocksdb
+        state.backend.incremental: true
+        AWS_REGION=us-east-1
+        AWS_ACCESS_KEY_ID=admin
+        AWS_SECRET_ACCESS_KEY=password
+        AWS_DEFAULT_REGION=us-east-1
+        S3_ENDPOINT=http://minio:9000
+        S3_PATH_STYLE_ACCESS=true
+        JAVA_TOOL_OPTIONS=-Daws.accessKeyId=admin -Daws.secretKey=password
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:18081"]
+    networks:
+      - iceberg_net
+
+  taskmanager:
+    container_name: taskmanager
+    build:
+      context: ./flink
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: jobmanager
+        rest.port: 18081
+        taskmanager.numberOfTaskSlots: 2
+        state.backend: rocksdb
+        state.backend.incremental: true
+        AWS_REGION=us-east-1
+        AWS_ACCESS_KEY_ID=admin
+        AWS_SECRET_ACCESS_KEY=password
+        AWS_DEFAULT_REGION=us-east-1
+        S3_ENDPOINT=http://minio:9000
+        S3_PATH_STYLE_ACCESS=true
+        JAVA_TOOL_OPTIONS=-Daws.accessKeyId=admin -Daws.secretKey=password
+
+    networks:
+      - iceberg_net
+
+  sql-client:
+    container_name: sql-client
+    depends_on:
+      jobmanager:
+        condition: service_healthy
+      taskmanager:
+        condition: service_started
+      minio:
+        condition: service_healthy
+      rest:
+        condition: service_healthy
+      mc:
+        condition: service_completed_successfully
+    build:
+      context: ./flink
+    environment:
+      FLINK_JOBMANAGER_HOST: jobmanager
+      S3_ENDPOINT: http://minio:9000
+      S3_PATH_STYLE_ACCESS: true
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      JAVA_TOOL_OPTIONS: -Daws.accessKeyId=admin -Daws.secretKey=password
+    volumes:
+      - type: bind
+        source: ./flink/config.yaml
+        target: /opt/flink/conf/flink-conf.yaml
+      - type: bind
+        source: ./flink/clickstream-filtering.sql
+        target: /opt/flink/clickstream-filtering.sql
+    command: >
+      /bin/sh -c "
+      /opt/flink/bin/sql-client.sh -f /opt/flink/clickstream-filtering.sql;
+      tail -f /dev/null
+      "
+
+    networks:
+      - iceberg_net
+
+  
+  ## MINIO
+
+  minio:
+    image: minio/minio
+    container_name: minio
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+      MINIO_DOMAIN: minio
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - minio_data:/data
+    networks:
+      iceberg_net:
+        aliases:
+          - warehouse.minio
+    ports:
+      - 9001:9001
+      - 9000:9000
+    command:
+      - server
+      - /data
+      - --console-address
+      - ":9001"
+
+  mc:
+    image: minio/mc
+    container_name: mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set minio http://minio:9000 admin password) do
+      echo 'waiting...' && sleep 1;
+      done;
+      /usr/bin/mc mb --ignore-existing minio/warehouse;
+      /usr/bin/mc anonymous set public minio/warehouse;
+      "
+
+    networks:
+      - iceberg_net
+
+  ## ICEBERG REST
+
+  rest:
+    image: tabulario/iceberg-rest
+    container_name: iceberg-rest
+    ports:
+      - 8181:8181
+
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_REGION: us-east-1
+      CATALOG_WAREHOUSE: s3://warehouse/
+      CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
+      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    depends_on:
+      mc:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "cat < /dev/null > /dev/tcp/localhost/8181"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - iceberg_net
+
+  ## TRINO
+
+  trino:
+    image: trinodb/trino:latest
+    container_name: trino
+    depends_on:
+      - rest
+      - minio
+    environment:
+      TRINO_USER: admin
+      TRINO_PASSWORD: admin
+    ports:
+      - 8080:8080
+    volumes:
+      - ./trino/iceberg.properties:/etc/trino/catalog/iceberg.properties
+
+    networks:
+      - iceberg_net
+
+  ## SUPERSET
+
+  superset:
+    build:
+      context: ./superset
+
+    container_name: superset
+
+    environment:
+      ADMIN_USERNAME: admin
+      ADMIN_EMAIL: admin@superset.com
+      ADMIN_PASSWORD: admin
+
+    ports:
+      - 8088:8088
+
+    networks:
+      - iceberg_net
+
+networks:
+  iceberg_net:
+    driver: bridge
+
+volumes:
+  minio_data:
+  superset-data:
